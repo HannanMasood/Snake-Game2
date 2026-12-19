@@ -1,0 +1,6 @@
+{
+  "name": "Retro Snake",
+  "description": "A classic retro pixel-art Snake game with authentic handheld display palettes, synthesized chiptune audio, and persistent high score tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
