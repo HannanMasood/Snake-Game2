@@ -1,0 +1,84 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user metadata document acting as the parent gate for mood entries.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Preferred first name or display label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "MoodEntry": {
+      "title": "MoodEntry",
+      "description": "A single mood check-in record logged by the user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the parent user document."
+        },
+        "mood": {
+          "type": "string",
+          "enum": ["calm", "okay", "energized", "tired", "stressed"],
+          "description": "Selected primary mood category."
+        },
+        "energy": {
+          "type": "integer",
+          "description": "Self-reported energy rating from 1 (low) to 5 (high)."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional brief journal reflection for the check-in."
+        },
+        "boosterUsed": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Optional booster activity label completed with this mood."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp recorded on creation."
+        }
+      },
+      "required": ["userId", "mood", "energy", "note", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile document serving as Master Gate for subcollections."
+    },
+    "/users/{userId}/moodEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/MoodEntry" },
+      "description": "Owner-only recent mood check-in history ordered by createdAt descending."
+    }
+  }
+}

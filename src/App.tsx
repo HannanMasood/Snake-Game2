@@ -1,739 +1,423 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
-import { GameCanvas } from './components/GameCanvas';
-import { RetroDPad } from './components/RetroDPad';
-import { SidebarPanel } from './components/SidebarPanel';
-import { retroAudio } from './game/audio';
-import { CELL_PX, renderGame } from './game/renderer';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { Clock, Heart, MessageCircle, Sparkles } from 'lucide-react';
+import { BoostersView } from './components/BoostersView';
+import { ChatView } from './components/ChatView';
+import { CheckInView } from './components/CheckInView';
+import { HistoryView } from './components/HistoryView';
+import { auth, googleProvider, testConnection } from './lib/firebase';
 import {
-  isTopScoreCandidate,
-  loadHighScores,
-  loadSettings,
-  sanitizeInitials,
-  saveHighScores,
-  saveSettings,
-} from './game/storage';
-import {
-  BONUS_DURATION_MS,
-  BONUS_SPAWN_EVERY,
-  Direction,
-  GameSettings,
-  GameState,
-  GRID_SIZE,
-  HighScoreEntry,
-  PALETTES,
-  PaletteId,
-  Particle,
-  Point,
-  ScorePopup,
-  SPEED_CONFIG,
-  SpeedMode,
-  WallMode,
-} from './game/types';
+  attachBoosterToCloudEntry,
+  createCloudMoodEntry,
+  createLocalMoodEntry,
+  deleteCloudMoodEntry,
+  deleteLocalMoodEntry,
+  fetchCloudMoodEntries,
+  loadLocalMoodEntries,
+  saveLocalMoodEntries,
+} from './lib/moodStorage';
+import { AppTab, BoosterId, ChatMessage, MoodEntryRecord, MoodId } from './lib/moodTypes';
 
-function createInitialSnake(): Point[] {
-  const cy = Math.floor(GRID_SIZE / 2);
-  const cx = Math.floor(GRID_SIZE / 2);
-  return [
-    { x: cx, y: cy },
-    { x: cx - 1, y: cy },
-    { x: cx - 2, y: cy },
-    { x: cx - 3, y: cy },
-  ];
-}
-
-function createTitlePreviewSnake(): Point[] {
-  return [
-    { x: 13, y: 10 },
-    { x: 12, y: 10 },
-    { x: 11, y: 10 },
-    { x: 10, y: 10 },
-    { x: 10, y: 9 },
-    { x: 10, y: 8 },
-    { x: 9, y: 8 },
-    { x: 8, y: 8 },
-    { x: 7, y: 8 },
-    { x: 7, y: 9 },
-    { x: 7, y: 10 },
-    { x: 7, y: 11 },
-  ];
-}
-
-function isOpposite(a: Direction, b: Direction): boolean {
-  return (
-    (a === 'UP' && b === 'DOWN') ||
-    (a === 'DOWN' && b === 'UP') ||
-    (a === 'LEFT' && b === 'RIGHT') ||
-    (a === 'RIGHT' && b === 'LEFT')
-  );
-}
-
-function pickEmptyCell(occupied: Point[]): Point {
-  const blocked = new Set(occupied.map((p) => `${p.x},${p.y}`));
-  const candidates: Point[] = [];
-  for (let y = 0; y < GRID_SIZE; y++) {
-    for (let x = 0; x < GRID_SIZE; x++) {
-      if (!blocked.has(`${x},${y}`)) {
-        candidates.push({ x, y });
-      }
-    }
-  }
-  if (candidates.length === 0) {
-    return { x: 0, y: 0 };
-  }
-  return candidates[Math.floor(Math.random() * candidates.length)];
-}
-
-function formatShortDate(date: Date): string {
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
-function spawnBurstParticles(
-  cell: Point,
-  count: number,
-  colorKey: 'ink' | 'mid' | 'accent'
-): Particle[] {
-  const cx = cell.x * CELL_PX + CELL_PX / 2;
-  const cy = cell.y * CELL_PX + CELL_PX / 2;
-  const out: Particle[] = [];
-  for (let i = 0; i < count; i++) {
-    const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5;
-    const speed = 28 + Math.random() * 44;
-    out.push({
-      x: cx,
-      y: cy,
-      vx: Math.cos(angle) * speed,
-      vy: Math.sin(angle) * speed,
-      lifeMs: 260 + Math.random() * 140,
-      totalMs: 400,
-      size: i % 2 === 0 ? 3 : 2,
-      colorKey,
-    });
-  }
-  return out;
-}
+const NAV_ITEMS: { id: AppTab; label: string; Icon: typeof Heart }[] = [
+  { id: 'checkin', label: 'Check-in', Icon: Heart },
+  { id: 'chat', label: 'Chat', Icon: MessageCircle },
+  { id: 'boosters', label: 'Boosters', Icon: Sparkles },
+  { id: 'history', label: 'History', Icon: Clock },
+];
 
 export default function App() {
-  const [settings, setSettings] = useState<GameSettings>(() => {
-    const loaded = loadSettings();
-    retroAudio.setMuted(loaded.muted);
-    return loaded;
-  });
-  const [highScores, setHighScores] = useState<HighScoreEntry[]>(() => loadHighScores());
-  const [gameState, setGameState] = useState<GameState>('TITLE_MENU');
-  const [score, setScore] = useState(0);
-  const [length, setLength] = useState(4);
-  const [level, setLevel] = useState(1);
-  const [isNewRecord, setIsNewRecord] = useState(false);
-  const [pendingRecordSave, setPendingRecordSave] = useState(false);
-  const [initials, setInitials] = useState(settings.lastInitials);
-  const [lastSavedScoreId, setLastSavedScoreId] = useState<string | null>(null);
-  const [activeWalls, setActiveWalls] = useState<WallMode>(settings.walls);
+  const [activeTab, setActiveTab] = useState<AppTab>('checkin');
+  const [activeBooster, setActiveBooster] = useState<BoosterId>('breathing');
+  const [selectedMood, setSelectedMood] = useState<MoodId>('okay');
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Auth & persistence state
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [entries, setEntries] = useState<MoodEntryRecord[]>(() => loadLocalMoodEntries());
+  const [localPendingCount, setLocalPendingCount] = useState<number>(() => loadLocalMoodEntries().length);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [savingCheckIn, setSavingCheckIn] = useState(false);
+  const [syncingLocal, setSyncingLocal] = useState(false);
 
-  // Mutable simulation refs for zero-lag 60fps rendering & fixed-timestep logic
-  const gameStateRef = useRef<GameState>('TITLE_MENU');
-  const settingsRef = useRef<GameSettings>(settings);
-  const highScoresRef = useRef<HighScoreEntry[]>(highScores);
-  const activeRunSpeedRef = useRef<SpeedMode>(settings.speed);
-  const activeRunWallsRef = useRef<WallMode>(settings.walls);
-
-  const snakeRef = useRef<Point[]>(createTitlePreviewSnake());
-  const directionRef = useRef<Direction>('RIGHT');
-  const inputQueueRef = useRef<Direction[]>([]);
-  const foodRef = useRef<Point>({ x: 15, y: 10 });
-  const bonusFoodRef = useRef<{ x: number; y: number; remainingMs: number; totalMs: number } | null>(null);
-  const foodEatenRef = useRef(0);
-  const scoreRef = useRef(0);
-  const particlesRef = useRef<Particle[]>([]);
-  const popupsRef = useRef<ScorePopup[]>([]);
-  const tickAccumRef = useRef(0);
-  const shakeTimeRef = useRef(0);
-  const shakeMagRef = useRef(0);
-  const deathFlashTimeRef = useRef(0);
-  const lastFrameTimeRef = useRef(0);
+  // Chat state kept completely separate from mini-game loops
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatSending, setChatSending] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
 
   useEffect(() => {
-    settingsRef.current = settings;
-    retroAudio.setMuted(settings.muted);
-    saveSettings(settings);
-  }, [settings]);
+    void testConnection();
+  }, []);
 
   useEffect(() => {
-    highScoresRef.current = highScores;
-  }, [highScores]);
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
 
+  // Load history from Firestore when signed in, or from localStorage when signed out.
   useEffect(() => {
-    gameStateRef.current = gameState;
-  }, [gameState]);
+    if (!authReady) return;
+    let cancelled = false;
 
-  const palette = useMemo(() => PALETTES[settings.palette], [settings.palette]);
-  const topScore = useMemo(() => {
-    const savedBest = highScores.length > 0 ? highScores[0].score : 0;
-    return Math.max(savedBest, score);
-  }, [highScores, score]);
-
-  const updateSettings = useCallback((patch: Partial<GameSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-  }, []);
-
-  const getCurrentTickMs = useCallback((): number => {
-    const cfg = SPEED_CONFIG[activeRunSpeedRef.current];
-    const tiers = Math.floor(foodEatenRef.current / 5);
-    return Math.max(cfg.minTickMs, cfg.baseTickMs - tiers * cfg.stepMs);
-  }, []);
-
-  const startNewGame = useCallback(() => {
-    retroAudio.unlock();
-    retroAudio.playStart();
-
-    const currentSettings = settingsRef.current;
-    activeRunSpeedRef.current = currentSettings.speed;
-    activeRunWallsRef.current = currentSettings.walls;
-    setActiveWalls(currentSettings.walls);
-
-    const initialSnake = createInitialSnake();
-    snakeRef.current = initialSnake;
-    directionRef.current = 'RIGHT';
-    inputQueueRef.current = [];
-    foodRef.current = pickEmptyCell(initialSnake);
-    bonusFoodRef.current = null;
-    foodEatenRef.current = 0;
-    scoreRef.current = 0;
-    particlesRef.current = [];
-    popupsRef.current = [];
-    tickAccumRef.current = 0;
-    shakeTimeRef.current = 0;
-    deathFlashTimeRef.current = 0;
-
-    setScore(0);
-    setLength(initialSnake.length);
-    setLevel(1);
-    setIsNewRecord(false);
-    setPendingRecordSave(false);
-    setLastSavedScoreId(null);
-    setGameState('PLAYING');
-    gameStateRef.current = 'PLAYING';
-  }, []);
-
-  const togglePause = useCallback(() => {
-    if (gameStateRef.current === 'PLAYING') {
-      retroAudio.playPause(true);
-      setGameState('PAUSED');
-      gameStateRef.current = 'PAUSED';
-    } else if (gameStateRef.current === 'PAUSED') {
-      retroAudio.playPause(false);
-      tickAccumRef.current = 0;
-      setGameState('PLAYING');
-      gameStateRef.current = 'PLAYING';
-    }
-  }, []);
-
-  const enqueueDirection = useCallback((dir: Direction) => {
-    if (gameStateRef.current !== 'PLAYING') return;
-    const queue = inputQueueRef.current;
-    const lastPlanned = queue.length > 0 ? queue[queue.length - 1] : directionRef.current;
-    if (dir === lastPlanned || isOpposite(dir, lastPlanned)) return;
-    if (queue.length < 2) {
-      queue.push(dir);
-      retroAudio.playTurn();
-    }
-  }, []);
-
-  const handleSaveScore = useCallback(() => {
-    const finalScore = scoreRef.current;
-    if (finalScore <= 0) {
-      setPendingRecordSave(false);
-      return;
-    }
-    const cleanInitials = sanitizeInitials(initials);
-    const entryId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const newEntry: HighScoreEntry = {
-      id: entryId,
-      initials: cleanInitials,
-      score: finalScore,
-      length: snakeRef.current.length,
-      speed: activeRunSpeedRef.current,
-      walls: activeRunWallsRef.current,
-      date: formatShortDate(new Date()),
-    };
-    const updated = saveHighScores([...highScoresRef.current, newEntry]);
-    setHighScores(updated);
-    highScoresRef.current = updated;
-    setLastSavedScoreId(entryId);
-    setPendingRecordSave(false);
-    setInitials(cleanInitials);
-    updateSettings({ lastInitials: cleanInitials });
-  }, [initials, updateSettings]);
-
-  const handleClearScores = useCallback(() => {
-    const cleared = saveHighScores([]);
-    setHighScores(cleared);
-    highScoresRef.current = cleared;
-    setLastSavedScoreId(null);
-  }, []);
-
-  const triggerGameOver = useCallback(() => {
-    const finalScore = scoreRef.current;
-    const currentEntries = highScoresRef.current;
-    const prevTop = currentEntries.length > 0 ? currentEntries[0].score : 0;
-    const beatAllTime = finalScore > prevTop && finalScore > 0;
-    const qualifiesTop5 = isTopScoreCandidate(finalScore, currentEntries);
-
-    gameStateRef.current = 'GAME_OVER';
-    setGameState('GAME_OVER');
-    setIsNewRecord(beatAllTime);
-    setPendingRecordSave(qualifiesTop5);
-    shakeTimeRef.current = 240;
-    shakeMagRef.current = 4;
-    deathFlashTimeRef.current = 90;
-
-    if (beatAllTime) {
-      retroAudio.playNewRecord();
-    } else {
-      retroAudio.playGameOver();
-    }
-  }, []);
-
-  const stepSimulation = useCallback(() => {
-    const queue = inputQueueRef.current;
-    if (queue.length > 0) {
-      const nextDir = queue.shift()!;
-      if (!isOpposite(nextDir, directionRef.current)) {
-        directionRef.current = nextDir;
-      }
-    }
-
-    const snake = snakeRef.current;
-    const head = snake[0];
-    const dir = directionRef.current;
-
-    let nx = head.x;
-    let ny = head.y;
-    if (dir === 'UP') ny -= 1;
-    if (dir === 'DOWN') ny += 1;
-    if (dir === 'LEFT') nx -= 1;
-    if (dir === 'RIGHT') nx += 1;
-
-    if (activeRunWallsRef.current === 'wrap') {
-      nx = (nx + GRID_SIZE) % GRID_SIZE;
-      ny = (ny + GRID_SIZE) % GRID_SIZE;
-    } else if (nx < 0 || nx >= GRID_SIZE || ny < 0 || ny >= GRID_SIZE) {
-      triggerGameOver();
-      return;
-    }
-
-    const eatingRegular = nx === foodRef.current.x && ny === foodRef.current.y;
-    const bonus = bonusFoodRef.current;
-    const eatingBonus = bonus !== null && nx === bonus.x && ny === bonus.y;
-
-    // Self-collision check (moving into tail cell that vacates this tick is allowed)
-    const bodyLimit = eatingRegular ? snake.length : snake.length - 1;
-    for (let i = 0; i < bodyLimit; i++) {
-      if (snake[i].x === nx && snake[i].y === ny) {
-        triggerGameOver();
+    const load = async () => {
+      setHistoryError(null);
+      if (!user) {
+        const local = loadLocalMoodEntries();
+        setEntries(local);
+        setLocalPendingCount(local.length);
+        setHistoryLoading(false);
         return;
       }
+
+      setHistoryLoading(true);
+      try {
+        const cloudEntries = await fetchCloudMoodEntries(user.uid);
+        if (!cancelled) {
+          setEntries(cloudEntries);
+          setLocalPendingCount(loadLocalMoodEntries().length);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '';
+          setHistoryError(
+            msg.includes('Missing or insufficient permissions')
+              ? 'Could not access your cloud mood log. Please sign out and back in.'
+              : 'Unable to load cloud history right now. Showing nothing until connection recovers.'
+          );
+        }
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user]);
+
+  const latestEntry = useMemo(() => (entries.length > 0 ? entries[0] : null), [entries]);
+
+  const handleSignIn = useCallback(async () => {
+    setHistoryError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user') return;
+      setHistoryError('Sign-in did not complete. Please allow the popup and try again.');
     }
+  }, []);
 
-    const nextSnake: Point[] = [{ x: nx, y: ny }, ...snake];
-    if (!eatingRegular) {
-      nextSnake.pop();
+  const handleSignOut = useCallback(async () => {
+    setHistoryError(null);
+    try {
+      await signOut(auth);
+    } catch {
+      setHistoryError('Could not sign out right now. Please try again.');
     }
-    snakeRef.current = nextSnake;
+  }, []);
 
-    const cfg = SPEED_CONFIG[activeRunSpeedRef.current];
+  const handleSaveCheckIn = useCallback(
+    async (payload: { mood: MoodId; energy: number; note: string }) => {
+      setSavingCheckIn(true);
+      setHistoryError(null);
+      try {
+        if (user) {
+          const created = await createCloudMoodEntry(user, payload);
+          setEntries((prev) => [created, ...prev]);
+        } else {
+          const created = createLocalMoodEntry(payload);
+          setEntries((prev) => [created, ...prev]);
+          setLocalPendingCount((c) => c + 1);
+        }
+      } finally {
+        setSavingCheckIn(false);
+      }
+    },
+    [user]
+  );
 
-    if (eatingRegular) {
-      foodEatenRef.current += 1;
-      const newLevel = Math.floor(foodEatenRef.current / 5) + 1;
-      const gain = cfg.pointsPerFood + (newLevel - 1) * 2;
-      scoreRef.current += gain;
+  const handleSyncLocalToCloud = useCallback(async () => {
+    if (!user) return;
+    const localItems = loadLocalMoodEntries();
+    if (localItems.length === 0) return;
 
-      setScore(scoreRef.current);
-      setLength(nextSnake.length);
-      setLevel(newLevel);
+    setSyncingLocal(true);
+    setHistoryError(null);
+    try {
+      const createdList: MoodEntryRecord[] = [];
+      // Migrate up to 10 most recent entries to keep writes light and quota-friendly
+      for (const item of localItems.slice(0, 10)) {
+        const synced = await createCloudMoodEntry(user, {
+          mood: item.mood,
+          energy: item.energy,
+          note: item.note,
+          boosterUsed: item.boosterUsed,
+        });
+        createdList.push(synced);
+      }
+      saveLocalMoodEntries([]);
+      setLocalPendingCount(0);
+      setEntries((prev) => [...createdList, ...prev].sort((a, b) => b.createdAtMs - a.createdAtMs));
+    } catch {
+      setHistoryError('Could not sync local check-ins right now. Your local entries are still safe.');
+    } finally {
+      setSyncingLocal(false);
+    }
+  }, [user]);
 
-      particlesRef.current.push(...spawnBurstParticles(foodRef.current, 8, 'ink'));
-      popupsRef.current.push({
-        x: nx * CELL_PX + CELL_PX / 2,
-        y: ny * CELL_PX,
-        text: `+${gain}`,
-        lifeMs: 560,
-        totalMs: 560,
-      });
+  const handleDeleteEntry = useCallback(
+    async (entry: MoodEntryRecord) => {
+      setHistoryError(null);
+      try {
+        if (entry.source === 'cloud' && user) {
+          await deleteCloudMoodEntry(user.uid, entry.id);
+          setEntries((prev) => prev.filter((item) => item.id !== entry.id));
+        } else {
+          const updated = deleteLocalMoodEntry(entry.id);
+          setEntries(updated);
+          setLocalPendingCount(updated.length);
+        }
+      } catch {
+        setHistoryError('Could not delete that entry right now. Please try again.');
+      }
+    },
+    [user]
+  );
 
-      retroAudio.playEat();
+  const handleBoosterCompleted = useCallback(
+    (boosterLabel: string) => {
+      if (!latestEntry) return;
+      if (latestEntry.source === 'cloud' && user) {
+        void attachBoosterToCloudEntry(user.uid, latestEntry.id, boosterLabel).catch(() => {
+          // Non-critical enrichment; never disrupt the user after completing a calming activity
+        });
+        setEntries((prev) =>
+          prev.map((item) =>
+            item.id === latestEntry.id ? { ...item, boosterUsed: boosterLabel } : item
+          )
+        );
+      } else {
+        const updated = loadLocalMoodEntries().map((item) =>
+          item.id === latestEntry.id ? { ...item, boosterUsed: boosterLabel } : item
+        );
+        saveLocalMoodEntries(updated);
+        setEntries(updated);
+      }
+    },
+    [latestEntry, user]
+  );
 
-      const occupied = bonusFoodRef.current
-        ? [...nextSnake, { x: bonusFoodRef.current.x, y: bonusFoodRef.current.y }]
-        : nextSnake;
-      foodRef.current = pickEmptyCell(occupied);
+  const sendChatRequest = useCallback(
+    async (conversation: ChatMessage[]) => {
+      setChatSending(true);
+      setChatError(null);
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: conversation.map((m) => ({ role: m.role, text: m.text })),
+            currentMood: selectedMood,
+            energy: latestEntry?.energy,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { reply?: string; error?: string };
+        if (!res.ok || !data.reply) {
+          throw new Error(data.error || 'Unable to get a reply right now.');
+        }
 
-      // Spawn a timed bonus star-fruit every 5 apples eaten
-      if (foodEatenRef.current % BONUS_SPAWN_EVERY === 0 && !bonusFoodRef.current) {
-        const spot = pickEmptyCell([...nextSnake, foodRef.current]);
-        bonusFoodRef.current = {
-          x: spot.x,
-          y: spot.y,
-          remainingMs: BONUS_DURATION_MS,
-          totalMs: BONUS_DURATION_MS,
+        const assistantMsg: ChatMessage = {
+          id: `a_${Date.now()}`,
+          role: 'assistant',
+          text: data.reply,
+          timestampMs: Date.now(),
         };
-        retroAudio.playBonusSpawn();
+        setMessages((prev) => [...prev, assistantMsg]);
+      } catch (err) {
+        setChatError(
+          err instanceof Error ? err.message : 'Something went wrong. Please try again.'
+        );
+      } finally {
+        setChatSending(false);
       }
-    } else if (eatingBonus && bonus) {
-      const ratio = Math.max(0.25, bonus.remainingMs / bonus.totalMs);
-      const gain = Math.round((cfg.bonusMaxPoints * ratio) / 5) * 5;
-      scoreRef.current += gain;
-      setScore(scoreRef.current);
+    },
+    [latestEntry?.energy, selectedMood]
+  );
 
-      particlesRef.current.push(...spawnBurstParticles(bonus, 14, 'mid'));
-      popupsRef.current.push({
-        x: nx * CELL_PX + CELL_PX / 2,
-        y: ny * CELL_PX,
-        text: `+${gain}`,
-        lifeMs: 750,
-        totalMs: 750,
-      });
+  const handleSendMessage = useCallback(
+    async (text: string) => {
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        text,
+        timestampMs: Date.now(),
+      };
+      const nextConversation = [...messages, userMsg];
+      setMessages(nextConversation);
+      await sendChatRequest(nextConversation);
+    },
+    [messages, sendChatRequest]
+  );
 
-      shakeTimeRef.current = 110;
-      shakeMagRef.current = 2;
-      bonusFoodRef.current = null;
-      retroAudio.playBonusEat();
-    }
-  }, [triggerGameOver]);
+  const handleRetryLast = useCallback(async () => {
+    if (messages.length === 0) return;
+    await sendChatRequest(messages);
+  }, [messages, sendChatRequest]);
 
-  // Main animation loop (fixed-timestep simulation + smooth visual FX)
-  useEffect(() => {
-    let rafId = 0;
-
-    const frame = (now: number) => {
-      if (lastFrameTimeRef.current === 0) {
-        lastFrameTimeRef.current = now;
-      }
-      const dt = Math.min(80, Math.max(0, now - lastFrameTimeRef.current));
-      lastFrameTimeRef.current = now;
-
-      if (gameStateRef.current === 'PLAYING') {
-        tickAccumRef.current += dt;
-        const tickMs = getCurrentTickMs();
-
-        // Update bonus timer even between discrete grid steps
-        if (bonusFoodRef.current) {
-          bonusFoodRef.current.remainingMs -= dt;
-          if (bonusFoodRef.current.remainingMs <= 0) {
-            bonusFoodRef.current = null;
-          }
-        }
-
-        let steps = 0;
-        while (tickAccumRef.current >= tickMs && steps < 2) {
-          tickAccumRef.current -= tickMs;
-          stepSimulation();
-          steps += 1;
-          if (gameStateRef.current !== 'PLAYING') break;
-        }
-      }
-
-      // Update particles & floating score popups
-      particlesRef.current = particlesRef.current
-        .map((p) => ({
-          ...p,
-          x: p.x + (p.vx * dt) / 1000,
-          y: p.y + (p.vy * dt) / 1000,
-          vx: p.vx * 0.94,
-          vy: p.vy * 0.94,
-          lifeMs: p.lifeMs - dt,
-        }))
-        .filter((p) => p.lifeMs > 0);
-
-      popupsRef.current = popupsRef.current
-        .map((pop) => ({
-          ...pop,
-          lifeMs: pop.lifeMs - dt,
-        }))
-        .filter((pop) => pop.lifeMs > 0);
-
-      // Update screen shake & brief hit flash
-      let shakeX = 0;
-      let shakeY = 0;
-      if (shakeTimeRef.current > 0) {
-        shakeTimeRef.current = Math.max(0, shakeTimeRef.current - dt);
-        const mag = shakeMagRef.current * (shakeTimeRef.current / 240);
-        shakeX = (Math.random() - 0.5) * 2 * Math.max(1, mag);
-        shakeY = (Math.random() - 0.5) * 2 * Math.max(1, mag);
-      }
-
-      const deathFlash = deathFlashTimeRef.current > 0;
-      if (deathFlashTimeRef.current > 0) {
-        deathFlashTimeRef.current = Math.max(0, deathFlashTimeRef.current - dt);
-      }
-
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const activePalette = PALETTES[settingsRef.current.palette];
-          const displayWalls =
-            gameStateRef.current === 'PLAYING' || gameStateRef.current === 'PAUSED'
-              ? activeRunWallsRef.current
-              : settingsRef.current.walls;
-
-          renderGame(ctx, {
-            snake: snakeRef.current,
-            direction: directionRef.current,
-            food: foodRef.current,
-            bonusFood: bonusFoodRef.current,
-            particles: particlesRef.current,
-            popups: popupsRef.current,
-            gameState: gameStateRef.current,
-            wallMode: displayWalls,
-            palette: activePalette,
-            timeMs: now,
-            shakeX,
-            shakeY,
-            deathFlash,
-          });
-        }
-      }
-
-      rafId = requestAnimationFrame(frame);
-    };
-
-    rafId = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(rafId);
-  }, [getCurrentTickMs, stepSimulation]);
-
-  // Keyboard listener
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isTyping =
-        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
-
-      if (isTyping) return;
-
-      const key = e.key.toLowerCase();
-
-      if (key === 'arrowup' || key === 'w') {
-        e.preventDefault();
-        enqueueDirection('UP');
-      } else if (key === 'arrowdown' || key === 's') {
-        e.preventDefault();
-        enqueueDirection('DOWN');
-      } else if (key === 'arrowleft' || key === 'a') {
-        e.preventDefault();
-        enqueueDirection('LEFT');
-      } else if (key === 'arrowright' || key === 'd') {
-        e.preventDefault();
-        enqueueDirection('RIGHT');
-      } else if (key === 'm') {
-        e.preventDefault();
-        setSettings((prev) => ({ ...prev, muted: !prev.muted }));
-      } else if (key === 'p') {
-        e.preventDefault();
-        togglePause();
-      } else if (key === ' ' || key === 'enter') {
-        if (gameStateRef.current === 'TITLE_MENU') {
-          e.preventDefault();
-          startNewGame();
-        } else if (gameStateRef.current === 'GAME_OVER' && !pendingRecordSave) {
-          e.preventDefault();
-          startNewGame();
-        } else if (key === ' ' && (gameStateRef.current === 'PLAYING' || gameStateRef.current === 'PAUSED')) {
-          e.preventDefault();
-          togglePause();
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [enqueueDirection, pendingRecordSave, startNewGame, togglePause]);
+  const handleOpenBooster = useCallback((booster: BoosterId) => {
+    setActiveBooster(booster);
+    setActiveTab('boosters');
+  }, []);
 
   return (
-    <div
-      className="min-h-screen w-full flex flex-col justify-center items-center px-4 py-6 sm:px-6 lg:px-8 transition-colors duration-200"
-      style={{
-        backgroundColor: palette.pageBg,
-        color: palette.uiText,
-      }}
-    >
-      <main className="w-full max-w-[980px] grid grid-cols-1 lg:grid-cols-[minmax(0,520px)_minmax(280px,1fr)] gap-6 lg:gap-8 items-start justify-center">
-        {/* Left: Retro Handheld Console Frame */}
-        <section
-          aria-label="Snake arcade console"
-          className="w-full rounded-sm border-2 p-4 sm:p-5 flex flex-col gap-3.5"
-          style={{
-            backgroundColor: palette.bezelBg,
-            borderColor: palette.bezelBorder,
-            color: palette.bezelText,
-          }}
-        >
-          {/* Console Header & Live Score Strip */}
-          <header className="flex items-end justify-between gap-4 border-b pb-2.5" style={{ borderColor: palette.bezelBorder }}>
-            <div className="flex items-baseline gap-2.5 min-w-0">
-              <span
-                className="text-lg sm:text-xl font-bold tracking-wide whitespace-nowrap shrink-0"
-                style={{ fontFamily: 'var(--font-display)' }}
-              >
-                Retro Snake
-              </span>
-            </div>
+    <div className="min-h-screen bg-[#F6F8F6] text-[#1A2621] flex flex-col">
+      {/* Compact Sticky Top Bar (3-zone contract) */}
+      <header className="sticky top-0 z-30 h-14 bg-[#F6F8F6]/90 backdrop-blur-md border-b border-[#E2E8E4]">
+        <div className="max-w-4xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={() => setActiveTab('checkin')}
+            className="text-xl font-semibold tracking-tight text-[#1A2621] whitespace-nowrap shrink-0 cursor-pointer"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            Kindred
+          </button>
 
-            <div className="flex items-baseline gap-4 tabular-nums shrink-0 text-xs sm:text-sm">
-              <div className="flex items-baseline gap-1.5">
-                <span className="text-[11px]" style={{ color: palette.uiTextMuted }}>
-                  Score
-                </span>
-                <span className="font-bold text-sm sm:text-base">
-                  {score.toString().padStart(5, '0')}
-                </span>
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <span className="text-[11px]" style={{ color: palette.uiTextMuted }}>
-                  Best
-                </span>
-                <span className="font-bold text-sm sm:text-base">
-                  {topScore.toString().padStart(5, '0')}
-                </span>
-              </div>
-            </div>
-          </header>
-
-          {/* Pixel Screen */}
-          <div className="w-full">
-            <GameCanvas
-              canvasRef={canvasRef}
-              gameState={gameState}
-              palette={palette}
-              scanlines={settings.scanlines}
-              score={score}
-              highScore={topScore}
-              length={length}
-              level={level}
-              isNewRecord={isNewRecord}
-              pendingRecordSave={pendingRecordSave}
-              initials={initials}
-              onInitialsChange={setInitials}
-              onSaveScore={handleSaveScore}
-              onStart={startNewGame}
-              onResume={togglePause}
-              onRestart={startNewGame}
-              onSwipeDirection={enqueueDirection}
-            />
-          </div>
-
-          {/* Unboxed Run Telemetry & Primary Console Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-            <div
-              className="flex items-center gap-2 text-xs tabular-nums"
-              style={{ color: palette.uiTextMuted }}
-            >
-              <span>Level {level}</span>
-              <span aria-hidden="true">·</span>
-              <span>Length {length}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {(gameState === 'PLAYING' || gameState === 'PAUSED' ? activeWalls : settings.walls) === 'solid'
-                  ? 'Solid'
-                  : 'Wrap'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {(gameState === 'PLAYING' || gameState === 'PAUSED') && (
+          {/* Desktop Navigation */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium" aria-label="Primary">
+            {NAV_ITEMS.map(({ id, label }) => {
+              const active = activeTab === id;
+              return (
                 <button
+                  key={id}
                   type="button"
-                  onClick={togglePause}
-                  style={{
-                    backgroundColor: palette.surfaceBg,
-                    borderColor: palette.bezelBorder,
-                    color: palette.uiText,
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-sm border cursor-pointer hover:opacity-85 whitespace-nowrap shrink-0"
+                  onClick={() => setActiveTab(id)}
+                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                    active
+                      ? 'text-[#1D5E52] border-[#236B5E]'
+                      : 'text-[#55665E] border-transparent hover:text-[#1A2621]'
+                  }`}
                 >
-                  {gameState === 'PAUSED' ? (
-                    <>
-                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Resume</span>
-                    </>
-                  ) : (
-                    <>
-                      <Pause className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Pause</span>
-                    </>
-                  )}
+                  {label}
                 </button>
-              )}
+              );
+            })}
+          </nav>
 
-              {gameState !== 'TITLE_MENU' && (
-                <button
-                  type="button"
-                  onClick={startNewGame}
-                  style={{
-                    backgroundColor: palette.surfaceBg,
-                    borderColor: palette.bezelBorder,
-                    color: palette.uiText,
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-sm border cursor-pointer hover:opacity-85 whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Restart</span>
-                </button>
-              )}
-
+          {/* Single Primary Header Action */}
+          <div className="shrink-0">
+            {user ? (
               <button
                 type="button"
-                onClick={() => updateSettings({ muted: !settings.muted })}
-                aria-label={settings.muted ? 'Unmute sound' : 'Mute sound'}
-                style={{
-                  backgroundColor: palette.surfaceBg,
-                  borderColor: palette.bezelBorder,
-                  color: palette.uiText,
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-sm border cursor-pointer hover:opacity-85 whitespace-nowrap shrink-0"
+                onClick={() => setActiveTab('history')}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-white border border-[#E2E8E4] text-xs font-medium text-[#1A2621] hover:border-[#236B5E] whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {settings.muted ? (
-                  <>
-                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Muted</span>
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Sound</span>
-                  </>
-                )}
+                {user.displayName?.split(' ')[0] || 'Synced'}
               </button>
-            </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSignIn}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#236B5E] hover:bg-[#1B544A] text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Sign in
+              </button>
+            )}
           </div>
+        </div>
+      </header>
 
-          {/* Mobile & Touch D-Pad */}
-          <div className="lg:hidden pt-2 border-t" style={{ borderColor: palette.bezelBorder }}>
-            <RetroDPad
-              palette={palette}
-              onDirection={enqueueDirection}
-              disabled={gameState !== 'PLAYING'}
-            />
-          </div>
-        </section>
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 pt-6 pb-24 md:pb-12">
+        {activeTab === 'checkin' && (
+          <CheckInView
+            selectedMood={selectedMood}
+            onSelectMood={setSelectedMood}
+            latestEntry={latestEntry}
+            saving={savingCheckIn}
+            isSignedIn={Boolean(user)}
+            onSaveCheckIn={handleSaveCheckIn}
+            onOpenChat={() => setActiveTab('chat')}
+            onOpenBooster={handleOpenBooster}
+          />
+        )}
 
-        {/* Right: High Scores Leaderboard & Options */}
-        <SidebarPanel
-          palette={palette}
-          settings={settings}
-          highScores={highScores}
-          lastSavedScoreId={lastSavedScoreId}
-          isPlaying={gameState === 'PLAYING' || gameState === 'PAUSED'}
-          onChangeSpeed={(speed) => updateSettings({ speed })}
-          onChangeWalls={(walls) => updateSettings({ walls })}
-          onChangePalette={(paletteId: PaletteId) => updateSettings({ palette: paletteId })}
-          onToggleScanlines={() => updateSettings({ scanlines: !settings.scanlines })}
-          onClearScores={handleClearScores}
-        />
+        {activeTab === 'chat' && (
+          <ChatView
+            messages={messages}
+            currentMood={selectedMood}
+            sending={chatSending}
+            error={chatError}
+            onSendMessage={handleSendMessage}
+            onRetryLast={handleRetryLast}
+            onResetChat={() => {
+              setMessages([]);
+              setChatError(null);
+            }}
+            onGoToBoosters={() => setActiveTab('boosters')}
+          />
+        )}
+
+        {activeTab === 'boosters' && (
+          <BoostersView
+            activeBooster={activeBooster}
+            onSelectBooster={setActiveBooster}
+            onBoosterCompleted={handleBoosterCompleted}
+          />
+        )}
+
+        {activeTab === 'history' && (
+          <HistoryView
+            entries={entries}
+            loading={historyLoading}
+            error={historyError}
+            isSignedIn={Boolean(user)}
+            userName={user?.displayName ?? null}
+            localPendingCount={localPendingCount}
+            syncingLocal={syncingLocal}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onSyncLocalToCloud={handleSyncLocalToCloud}
+            onDeleteEntry={handleDeleteEntry}
+            onGoToCheckIn={() => setActiveTab('checkin')}
+          />
+        )}
       </main>
+
+      {/* Mobile Bottom Tab Bar (stays well under 15% viewport height cap) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E2E8E4] pb-safe"
+      >
+        <div className="grid grid-cols-4 h-16">
+          {NAV_ITEMS.map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors cursor-pointer ${
+                  active ? 'text-[#236B5E]' : 'text-[#55665E]'
+                }`}
+              >
+                <Icon
+                  className="w-5 h-5"
+                  strokeWidth={active ? 2.25 : 1.75}
+                  aria-hidden="true"
+                />
+                <span className="text-[11px] font-medium leading-none">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 }
